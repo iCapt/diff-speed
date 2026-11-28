@@ -1,14 +1,36 @@
-// Fast drop-in for makefun-diff 1.0.0.
-// Own implementation (no copied code): intern lines to integer ids, run Myers on
-// ids with a dense Int32Array frontier, record the V history, backtrack to rebuild
-// the exact edit script, then format the patch exactly as makefun-diff does.
-// Tie-break: deletion wins when a deletion and an insertion reach the same point.
+// Fast drop-in for makefun-diff 1.0.0, v2 — anchored Myers.
+// Own implementation (no copied code): intern lines to integer ids, split the
+// middle at block anchors (runs of >=2 consecutive unique lines that match in
+// both texts, in consistent order, near the local drift), run exact Myers on
+// each small segment between anchors, and format the patch exactly as
+// makefun-diff does. Tie-break: deletion wins when a deletion and an insertion
+// reach the same point (the rule makefun-diff uses).
+//
+// Why anchors are safe here (and why naive patience anchoring is not):
+//  - a moved block (4-30 lines, moved 50-2000 lines) is rejected by the drift
+//    filter: its k = i - j jumps by the move span (>= 50) from the last
+//    accepted anchor, and the filter allows at most 32. The drift change
+//    *after* a moved block is only its length (<= 30), so later anchors pass.
+//  - a swap of two lines can never be anchored: the two lines are in reverse
+//    order, so they form two singleton blocks, and singletons are discarded.
+//    Exact Myers then handles the swap, as the baseline does.
+//  - a block anchor (>= 2 consecutive unique matching lines, in consistent
+//    order, near the drift) is a run the greedy path follows as a snake; the
+//    segments between anchors are diffed by exact Myers, so the concatenated
+//    script is the Myers script whenever every anchor lies on it.
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
 const KEEP = 0;
 const DELETE = 1;
 const INSERT = 2;
+
+// An anchor block's k may move at most this far from the last accepted
+// anchor's k. Moved blocks move >= 50 lines, so 32 rejects every one of them
+// while the drift between nearby anchors moves by only a few edits.
+const DRIFT_MAX = 32;
+// An anchor block must be at least this many consecutive unique matching lines.
+const BLOCK_MIN = 2;
 
 /** Split a text into lines, each with its "\n" except possibly the last. */
 function splitLines(text) {
@@ -31,83 +53,93 @@ function written(op, line) {
   return line.endsWith('\n') ? op + line : op + line + '\n%\n';
 }
 
+// ---------------------------------------------------------------- exact Myers on one segment (flat trace, reused buffer)
+
+let trace = new Int32Array(1 << 16);
+trace.fill(-1);
+let traceCap = 1 << 16;
+
+function ensureTrace(need) {
+  if (need <= traceCap) return;
+  let cap = traceCap;
+  while (cap < need) cap *= 2;
+  const next = new Int32Array(cap);
+  next.fill(-1);
+  next.set(trace.subarray(0, traceCap));
+  trace = next;
+  traceCap = cap;
+}
+
 /**
- * The edit runs of the middle (after prefix/suffix trim), as [{ kind, count }],
- * where kind is KEEP / DELETE / INSERT. aIds and bIds are the interned id arrays
- * (Int32Array), aLo/aHi and bLo/bHi the middle ranges. aLen/bLen are the lengths.
- * Returns the runs of the middle only.
+ * Exact Myers runs for the segment aIds[aLo..aLo+aLen) vs bIds[bLo..bLo+bLen).
+ * Same search as the v1 solve.js (forward greedy, deletion-wins tie-break),
+ * with the trace in one flat reused array. Returns [{ kind, count }] covering
+ * the whole segment (KEEP runs included).
  */
-function middleRuns(aIds, aLo, aLen, bIds, bLo, bLen) {
+function segmentRuns(aIds, aLo, aLen, bIds, bLo, bLen) {
   if (aLen === 0 && bLen === 0) return [];
   if (aLen === 0) return [{ kind: INSERT, count: bLen }];
   if (bLen === 0) return [{ kind: DELETE, count: aLen }];
 
-  // Views of the middle, so the hot loop indexes with bare sx / sy.
   const aMid = aIds.subarray(aLo, aLo + aLen);
   const bMid = bIds.subarray(bLo, bLo + bLen);
-
-  const maxD = aLen + bLen;
-  // Layers: one Int32Array per edit distance d, holding the furthest x for
-  // each diagonal. Layer d has 2d+5 slots (a pad slot on each side, so the
-  // reads for k-1 / k+1 never go out of bounds); diagonal k lives at
-  // index k+d+2. Each layer is a stable const array, so the hot loop stays
-  // optimizable, and the backtrack reads the layers back afterwards.
-  const layers = [];
-  const layer0 = new Int32Array(5);
-  layer0.fill(-1);
 
   // Layer 0: diagonal 0, x = 0, then the snake.
   let x0 = 0;
   let y0 = 0;
   while (x0 < aLen && y0 < bLen && aMid[x0] === bMid[y0]) { x0++; y0++; }
-  layer0[2] = x0;
-  layers.push(layer0);
-  if (x0 >= aLen && y0 >= bLen) return []; // middle identical (should not happen after trim)
+  if (x0 >= aLen && y0 >= bLen) return [{ kind: KEEP, count: aLen }];
 
+  // The trace is reused across segments, so the region this search uses must
+  // start clean. We fill lazily as d grows (ensureTrace fills new ground),
+  // but stale values from an earlier, larger search can sit below the new
+  // search's top, so fill the whole span we are about to use. The span is
+  // bounded by the search's own D, which we learn as we go; fill in chunks.
+  ensureTrace(3);
+  trace[2] = x0;
+
+  const maxD = aLen + bLen;
   let D = -1;
   let kFinal = 0;
   for (let d = 1; d <= maxD; d++) {
-    const prev = layers[d - 1];
-    const cur = new Int32Array(2 * d + 5);
-    cur.fill(-1);
-    // ri is the index of prev[k-1]; wi is the index of cur[k].
-    // Both advance by 2 as k advances by 2. prev index of diagonal kk is
-    // kk+d+1, so for kk=k-1 it is k+d (0 when k=-d); cur index of k is k+d+2.
-    let ri = 0;
-    let wi = 2;
+    const basePrev = (d - 1) * (d - 1);
+    const baseCur = d * d;
+    const need = baseCur + 2 + 2 * d + 1;
+    ensureTrace(need);
+    // Clean the fresh layer (entries above the previous layer's top may hold
+    // stale values from an earlier search on this reused buffer).
+    for (let i = baseCur + 2; i < need; i++) trace[i] = -1;
+    let ri = basePrev;
+    let wi = baseCur + 2;
     for (let k = -d; k <= d; k += 2, ri += 2, wi += 2) {
-      const xRemove = prev[ri];
-      const xAdd = prev[ri + 2];
+      const xRemove = trace[ri];
+      const xAdd = trace[ri + 2];
       const canRemove = xRemove !== -1 && xRemove < aLen;
       const canAdd = xAdd !== -1 && (xAdd - k - 1) < bLen;
-      if (!canRemove && !canAdd) { cur[wi] = -1; continue; }
+      if (!canRemove && !canAdd) { trace[wi] = -1; continue; }
       const byDeletion = canRemove ? xRemove + 1 : -2;
       const byInsertion = canAdd ? xAdd : -2;
-      let nx;
-      if (byDeletion >= byInsertion) nx = xRemove + 1;
-      else nx = xAdd;
+      const nx = byDeletion >= byInsertion ? xRemove + 1 : xAdd;
       let sx = nx;
       let sy = nx - k;
       const limit = aLen < bLen + k ? aLen : bLen + k;
       while (sx < limit && aMid[sx] === bMid[sy]) { sx++; sy++; }
-      cur[wi] = sx;
-      if (sx >= aLen && sy >= bLen) { D = d; kFinal = k; layers.push(cur); break; }
+      trace[wi] = sx;
+      if (sx >= aLen && sy >= bLen) { D = d; kFinal = k; break; }
     }
-    if (D === -1) layers.push(cur);
-    else break;
+    if (D !== -1) break;
   }
   if (D === -1) throw new Error('diff: search ended without reaching both ends');
 
   // Backtrack from (D, kFinal, aLen, bLen) to (0,0), collecting runs in reverse.
-  const rev = []; // { kind, count } in reverse order (last operation first)
+  const rev = [];
   const vAt = (dd, kk) => {
     if (kk < -dd || kk > dd) return -1;
-    return layers[dd][kk + dd + 2];
+    return trace[dd * dd + 2 + kk + dd];
   };
   let d = D;
   let k = kFinal;
   let x = aLen;
-  // y = x - k at every step (kept implicit).
   while (d > 0) {
     const xDel = vAt(d - 1, k - 1);
     const xIns = vAt(d - 1, k + 1);
@@ -127,22 +159,109 @@ function middleRuns(aIds, aLo, aLen, bIds, bLo, bLen) {
     }
     if (snakeLen > 0) rev.push({ kind: KEEP, count: snakeLen });
     rev.push({ kind: isDeletion ? DELETE : INSERT, count: 1 });
-    // Move to the predecessor.
-    if (isDeletion) { k = k - 1; }
-    else { k = k + 1; }
+    if (isDeletion) k = k - 1;
+    else k = k + 1;
     x = xPrev;
     d--;
   }
-  // Initial snake at layer 0 (from (0,0) to (x, x)); x should be 0 after trim, but keep it general.
   if (x > 0) rev.push({ kind: KEEP, count: x });
 
-  // Reverse into forward order and merge consecutive runs of the same kind.
   const runs = [];
   for (let i = rev.length - 1; i >= 0; i--) {
     const r = rev[i];
     const last = runs.length > 0 ? runs[runs.length - 1] : undefined;
     if (last !== undefined && last.kind === r.kind) last.count += r.count;
     else runs.push({ kind: r.kind, count: r.count });
+  }
+  return runs;
+}
+
+// ---------------------------------------------------------------- anchored middle
+
+/**
+ * The edit runs of the middle (after prefix/suffix trim), as [{ kind, count }].
+ * Splits the middle at block anchors and runs exact Myers per segment.
+ */
+function middleRuns(aIds, aLo, aLen, bIds, bLo, bLen, nextId) {
+  if (aLen === 0 && bLen === 0) return [];
+  if (aLen === 0) return [{ kind: INSERT, count: bLen }];
+  if (bLen === 0) return [{ kind: DELETE, count: aLen }];
+
+  // Small middles: exact Myers directly (anchoring overhead is not worth it).
+  if (aLen + bLen <= 64) return segmentRuns(aIds, aLo, aLen, bIds, bLo, bLen);
+
+  const aMid = aIds.subarray(aLo, aLo + aLen);
+  const bMid = bIds.subarray(bLo, bLo + bLen);
+
+  // Counts of each id in the middle of each text, and each id's position in b.
+  const countA = new Int32Array(nextId);
+  const countB = new Int32Array(nextId);
+  const posB = new Int32Array(nextId);
+  posB.fill(-1);
+  for (let i = 0; i < aLen; i++) countA[aMid[i]]++;
+  for (let j = 0; j < bLen; j++) {
+    const id = bMid[j];
+    if (countB[id] === 0) posB[id] = j;
+    countB[id]++;
+  }
+
+  // Candidate anchor blocks: maximal runs of consecutive positions where the
+  // line is unique in both middles and the b position advances by 1 per step.
+  // A block is accepted only if it has >= BLOCK_MIN lines, its b start is
+  // after the last accepted block's b end (consistent order, A-first), and its
+  // k is within DRIFT_MAX of the last accepted block's k (rejects moved blocks).
+  const runs = [];
+  let ai = 0; // a position just past the last accepted block (or 0)
+  let bj = 0; // b position just past the last accepted block (or 0)
+  let kRef = 0;
+  let haveAnchor = false;
+
+  let i = 0;
+  while (i < aLen) {
+    const id = aMid[i];
+    if (countA[id] !== 1 || countB[id] !== 1) { i++; continue; }
+    const j = posB[id];
+    // Extend the block while lines stay unique and consecutive in both.
+    let len = 1;
+    while (i + len < aLen && j + len < bLen) {
+      const nid = aMid[i + len];
+      if (countA[nid] !== 1 || countB[nid] !== 1 || posB[nid] !== j + len) break;
+      len++;
+    }
+    if (len >= BLOCK_MIN) {
+      const k = i - j;
+      const okOrder = !haveAnchor || j > bj - 1; // b start after last block's b end (bj is past it)
+      const okDrift = !haveAnchor || (k - kRef <= DRIFT_MAX && kRef - k <= DRIFT_MAX);
+      if (okOrder && okDrift) {
+        // Diff the gap before this block, then keep the block.
+        if (i > ai || j > bj) {
+          const gap = segmentRuns(aIds, aLo + ai, i - ai, bIds, bLo + bj, j - bj);
+          for (const r of gap) {
+            const last = runs.length > 0 ? runs[runs.length - 1] : undefined;
+            if (last !== undefined && last.kind === r.kind) last.count += r.count;
+            else runs.push({ kind: r.kind, count: r.count });
+          }
+        }
+        const last = runs.length > 0 ? runs[runs.length - 1] : undefined;
+        if (last !== undefined && last.kind === KEEP) last.count += len;
+        else runs.push({ kind: KEEP, count: len });
+        ai = i + len;
+        bj = j + len;
+        kRef = k;
+        haveAnchor = true;
+      }
+    }
+    i += len;
+  }
+
+  // The tail after the last accepted block.
+  if (ai < aLen || bj < bLen) {
+    const gap = segmentRuns(aIds, aLo + ai, aLen - ai, bIds, bLo + bj, bLen - bj);
+    for (const r of gap) {
+      const last = runs.length > 0 ? runs[runs.length - 1] : undefined;
+      if (last !== undefined && last.kind === r.kind) last.count += r.count;
+      else runs.push({ kind: r.kind, count: r.count });
+    }
   }
   return runs;
 }
@@ -178,7 +297,7 @@ export function run(input) {
   while (prefix < n && prefix < m && aIds[prefix] === bIds[prefix]) prefix++;
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && aIds[n - 1 - suffix] === bIds[m - 1 - suffix]) suffix++;
-  const mid = middleRuns(aIds, prefix, n - prefix - suffix, bIds, prefix, m - prefix - suffix);
+  const mid = middleRuns(aIds, prefix, n - prefix - suffix, bIds, prefix, m - prefix - suffix, nextId);
 
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
